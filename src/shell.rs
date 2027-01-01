@@ -83,7 +83,7 @@ unsafe fn selection(front: HWND, desktop: bool) -> Result<Vec<PathBuf>> {
         for n in 0..windows.Count()? {
             let Ok(found) = windows.Item(&VARIANT::from(n)) else { continue };
             let Ok(at) = found.cast::<IWebBrowserApp>().and_then(|b| b.HWND()) else { continue };
-            if at.0 as isize != front.0 as isize {
+            if at.0 != front.0 as isize {
                 continue;
             }
             let Ok(browser) = browser(found) else { continue };

@@ -168,7 +168,7 @@ fn a_damaged_or_changed_half_is_not_trusted() {
     for damage_source in [false, true] {
         let s = side(|_| None);
         let file = s.file("big.bin", 8_000_000);
-        let _ = s.send(bad_line(s.at, 5_000_000, false), ID, &[file.clone()]);
+        let _ = s.send(bad_line(s.at, 5_000_000, false), ID, std::slice::from_ref(&file));
         std::thread::sleep(std::time::Duration::from_millis(300));
         let half = s.got(&format!(".arriving/{ID}/big.bin"));
         // What a power cut leaves: the right length, but zeros inside.
@@ -176,7 +176,7 @@ fn a_damaged_or_changed_half_is_not_trusted() {
         let mut bytes = fs::read(target).unwrap();
         bytes[1_000_000..1_100_000].fill(0);
         fs::write(target, bytes).unwrap();
-        s.send(s.at, ID, &[file.clone()]).unwrap();
+        s.send(s.at, ID, std::slice::from_ref(&file)).unwrap();
         assert_eq!(fs::read(&file).unwrap(), fs::read(s.got("big.bin")).unwrap());
     }
 }
@@ -185,7 +185,7 @@ fn a_damaged_or_changed_half_is_not_trusted() {
 fn a_lost_answer_does_not_make_a_second_copy() {
     let s = side(|_| None);
     let file = s.file("once.bin", 500_000);
-    assert!(s.send(bad_line(s.at, usize::MAX, true), ID, &[file.clone()]).is_err());
+    assert!(s.send(bad_line(s.at, usize::MAX, true), ID, std::slice::from_ref(&file)).is_err());
     s.send(s.at, ID, &[file]).unwrap();
     assert_eq!(s.arrived(), 1);
     assert!(!s.got("once (2).bin").exists());

@@ -124,6 +124,7 @@ pub fn find(net: &Tailnet, port: u16) -> Vec<Found> {
         let tell = tell.clone();
         std::thread::spawn(move || {
             if let Ok((name, _)) = send::ping(line) {
+                let name = if name.is_empty() { device.machine.clone() } else { name };
                 let _ = tell.send(Found { device, name });
             }
         });

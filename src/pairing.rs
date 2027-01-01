@@ -3,7 +3,7 @@
 use crate::receive::{Gate, Who};
 use crate::send::{self, Line};
 use crate::tailnet::{Device, Directory, Found};
-use crate::wire::Answer;
+use crate::wire::{self, Answer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
@@ -157,7 +157,7 @@ impl Pairing {
         let Some(line) = self.line(&paired.id, age) else { return Link::Off };
         match send::ping(line) {
             Ok((name, true)) => {
-                if name != paired.name {
+                if name != paired.name && !name.is_empty() {
                     let paired = Paired { name, ..paired };
                     self.state.lock().unwrap().paired = Some(paired.clone());
                     (self.changed)(&paired);
@@ -202,8 +202,8 @@ impl Gate for Pairing {
     }
 
     fn pair(&self, device: Device, name: String) -> Answer {
-        let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
-        let who = Found { name: if name.trim().is_empty() { device.machine.clone() } else { name }, device };
+        let name = wire::clean_name(&name);
+        let who = Found { name: if name.is_empty() { device.machine.clone() } else { name }, device };
         let mut state = self.state.lock().unwrap();
         let id = &who.device.id;
         if state.paired.as_ref().is_some_and(|p| p.id == *id) {

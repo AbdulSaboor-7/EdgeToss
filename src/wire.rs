@@ -5,6 +5,8 @@ use std::io::{self, Read, Write};
 
 pub const MAGIC: &[u8; 6] = b"EDGE2\n";
 pub const MAX_MESSAGE: usize = 32 << 20;
+/// Enough for everything except a list of files.
+pub const SHORT: usize = 4096;
 pub const CHUNK: usize = 256 << 10;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -54,6 +56,14 @@ pub enum Answer {
     /// The same transfer is still running on an older connection.
     Busy,
     Refused { reason: String },
+}
+
+/// A name from another laptop, fit to show: short, and without characters
+/// that are invisible or turn text around.
+pub fn clean_name(name: &str) -> String {
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+    let name: String = name.chars().filter(|c| !hidden(*c)).take(40).collect();
+    name.trim().into()
 }
 
 pub fn put<T: Serialize>(to: &mut impl Write, message: &T) -> io::Result<()> {

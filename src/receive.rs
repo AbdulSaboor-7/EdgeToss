@@ -7,6 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,7 +56,12 @@ pub struct Inbox {
     pub events: Box<dyn Fn(Event) + Send + Sync>,
     arrivals: Mutex<Vec<Arrival>>,
     active: Mutex<HashSet<String>>,
+    /// Open connections from laptops we are not paired with.
+    strangers: AtomicUsize,
 }
+
+/// More than this at once is not someone asking to pair.
+const STRANGERS: usize = 24;
 
 #[derive(Debug, PartialEq)]
 pub enum Who {
@@ -84,7 +90,7 @@ impl Inbox {
         events: Box<dyn Fn(Event) + Send + Sync>,
     ) -> Self {
         let arrivals = fs::read(&history).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Inbox { name, folder, history, gate, mark: risk::mark, free_space, events, arrivals: Mutex::new(arrivals), active: Mutex::default() }
+        Inbox { name, folder, history, gate, mark: risk::mark, free_space, events, arrivals: Mutex::new(arrivals), active: Mutex::default(), strangers: AtomicUsize::new(0) }
     }
 
     pub fn arrivals(&self) -> Vec<Arrival> {
@@ -112,15 +118,25 @@ impl Inbox {
                 continue;
             };
             failures = 0;
+            let Ok(ip) = stream.peer_addr().map(|a| a.ip()) else { continue };
+            // Our own laptop is never turned away because of others.
+            let likely = self.gate.likely(ip);
+            if !likely && self.strangers.fetch_add(1, Ordering::SeqCst) >= STRANGERS {
+                self.strangers.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
             let inbox = self.clone();
             std::thread::spawn(move || {
-                let _ = inbox.serve(stream);
+                let _ = inbox.serve(stream, ip, likely);
+                if !likely {
+                    inbox.strangers.fetch_sub(1, Ordering::SeqCst);
+                }
             });
         }
     }
 
-    fn serve(&self, mut stream: TcpStream) -> io::Result<()> {
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    fn serve(&self, mut stream: TcpStream, ip: IpAddr, likely: bool) -> io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(if likely { 60 } else { 10 })))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         stream.set_nodelay(true)?;
         let mut magic = [0; 6];
@@ -128,10 +144,8 @@ impl Inbox {
         if &magic != MAGIC {
             return Ok(());
         }
-        let ip = stream.peer_addr()?.ip();
-        let likely = self.gate.likely(ip);
         // A stranger has nothing long to say.
-        let hello = wire::get_up_to(&mut stream, if likely { MAX_MESSAGE } else { 4096 })?;
+        let hello = wire::get_up_to(&mut stream, if likely { MAX_MESSAGE } else { wire::SHORT })?;
         if likely {
             (self.events)(Event::Seen);
         }
@@ -140,7 +154,10 @@ impl Inbox {
         }
         // Everything else needs to know for certain who this is.
         match (hello, self.gate.who(ip)) {
-            (Hello::Offer(offer), Who::Paired(id)) => self.take(stream, offer, &id),
+            (Hello::Offer(offer), Who::Paired(id)) => {
+                stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+                self.take(stream, offer, &id)
+            }
             (Hello::Opened { id }, Who::Paired(by)) => {
                 (self.events)(Event::Opened { id, by });
                 wire::put(&mut stream, &Answer::Saved)

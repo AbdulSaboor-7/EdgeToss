@@ -91,8 +91,8 @@ fn connect(line: Line) -> Result<TcpStream, Problem> {
 pub fn ping(line: Line) -> Result<(String, bool), Problem> {
     let mut stream = connect(line)?;
     wire::put(&mut stream, &Hello::Ping).map_err(later)?;
-    match wire::get(&mut stream).map_err(later)? {
-        Answer::Pong { name, paired } => Ok((name, paired)),
+    match wire::get_up_to(&mut stream, wire::SHORT).map_err(later)? {
+        Answer::Pong { name, paired } => Ok((wire::clean_name(&name), paired)),
         other => Err(Problem::Later(format!("unexpected answer: {other:?}"))),
     }
 }
@@ -100,7 +100,7 @@ pub fn ping(line: Line) -> Result<(String, bool), Problem> {
 pub fn pair(line: Line, name: &str) -> Result<Answer, Problem> {
     let mut stream = connect(line)?;
     wire::put(&mut stream, &Hello::Pair { name: name.into() }).map_err(later)?;
-    wire::get(&mut stream).map_err(later)
+    wire::get_up_to(&mut stream, wire::SHORT).map_err(later)
 }
 
 pub fn opened(line: Line, id: &str) -> Result<(), Problem> {

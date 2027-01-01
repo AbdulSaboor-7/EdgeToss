@@ -59,7 +59,7 @@ fn only_our_laptop_may_send_or_say_opened() {
     let file = fake.file("virus.exe", b"x");
     for from in [ip(4), ip(1)] {
         let line = Line { from, to };
-        assert!(matches!(send::send(line, ID, "Ali", &[file.clone()], |_, _| true), Err(Problem::Later(_))), "{from}");
+        assert!(matches!(send::send(line, ID, "Ali", std::slice::from_ref(&file), |_, _| true), Err(Problem::Later(_))), "{from}");
         let _ = send::opened(line, &id);
         assert!(!send::ping(line).is_ok_and(|(_, paired)| paired), "{from}");
     }
@@ -213,4 +213,30 @@ fn a_laptop_known_by_address_becomes_known_by_id() {
     assert!(me.pairing.behind("at:127.0.0.99", NOW).is_none() && me.pairing.behind("n3", NOW).is_none());
     assert!(matches!(me.pairing.pair(device(3), "\n\t ".into()), Answer::Asked));
     assert_eq!(me.pairing.request().unwrap().name, "laptop-3");
+}
+
+#[test]
+fn a_flood_of_strangers_does_not_lock_our_laptop_out() {
+    let port = free_port();
+    let me = Laptop::new(2, "Sam", port, Some(3));
+    me.listen();
+    let ali = Laptop::new(3, "Ali", port, Some(2));
+    let held: Vec<_> = (0..200).filter_map(|_| std::net::TcpStream::connect((ip(2), port)).ok()).collect();
+    pause();
+    let stranger = Line { from: ip(4), to: SocketAddr::new(ip(2), port) };
+    assert!(send::ping(stranger).is_err());
+    assert_eq!(ali.pairing.check(NOW), Link::On);
+    ali.drop_file("in a crowd.txt");
+    ali.tick();
+    until("our file", || me.has("Ali", "in a crowd.txt"));
+    drop(held);
+    until("strangers can ask again", || send::ping(stranger).is_ok());
+}
+
+#[test]
+fn names_cannot_hide_anything() {
+    use edgetoss::wire::clean_name;
+    assert_eq!(clean_name("  Ali\u{202E}\u{200B}\n "), "Ali");
+    assert_eq!(clean_name("عبدالصبور"), "عبدالصبور");
+    assert_eq!(clean_name(&"x".repeat(5000)).len(), 40);
 }

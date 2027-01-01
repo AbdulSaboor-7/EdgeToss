@@ -1,3 +1,4 @@
-# Needs nothing installed: the C runtime is inside the program.
+# Needs nothing installed: the C runtime is inside the program. And it loads
+# Windows' own files only from Windows, never from the folder it is started in.
 [build]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]
