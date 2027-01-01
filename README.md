@@ -25,3 +25,7 @@ They find each other by themselves. To update, download and run the newer `toss.
 ## Build
 
 With [Rust](https://rustup.rs) installed, run `.\build.ps1`. Run the tests with `cargo test`.
+
+## License
+
+[MIT](LICENSE)
