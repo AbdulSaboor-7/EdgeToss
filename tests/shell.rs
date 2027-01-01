@@ -34,3 +34,16 @@ fn reads_the_desktop_selection() {
     unsafe { OleInitialize(None).unwrap() };
     println!("{} selected on the desktop", shell::desktop_selection().unwrap().len());
 }
+
+#[test]
+fn a_program_cannot_pose_as_the_folder_beside_it() {
+    unsafe { OleInitialize(None).unwrap() };
+    let root = std::env::temp_dir().join(format!("edgetoss-pose-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("Photos")).unwrap();
+    for name in ["Photos.exe", "Photos.bat", "Photos.lnk"] {
+        std::fs::write(root.join(name), "x").unwrap();
+    }
+    assert!(shell::exact(&root.join("Photos")).unwrap().is_dir());
+    assert!(shell::exact(&root.join("gone")).is_none() && !shell::open(&root.join("gone")));
+    std::fs::remove_dir_all(root).unwrap();
+}

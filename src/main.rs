@@ -941,7 +941,7 @@ unsafe extern "system" fn handle(window: HWND, message: u32, wp: WPARAM, lp: LPA
         }
         WM_COPYDATA => {
             let data = unsafe { &*(lp.0 as *const COPYDATASTRUCT) };
-            if data.dwData == SEND_FILES {
+            if data.dwData == SEND_FILES && !data.lpData.is_null() {
                 let bytes = unsafe { std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize) };
                 if let Ok(files) = serde_json::from_slice(bytes) {
                     with(|a| {

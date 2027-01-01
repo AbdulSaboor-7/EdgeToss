@@ -3,7 +3,7 @@ use crate::WM_NEWS;
 use crate::setup::Config;
 use edgetoss::outbox::Outbox;
 use edgetoss::pairing::{Link, Pairing};
-use edgetoss::receive::{Event, Inbox};
+use edgetoss::receive::{Event, Inbox, sweep};
 use edgetoss::tailnet::{Directory, Found};
 use edgetoss::{shell, tailnet};
 use std::collections::HashMap;
@@ -142,6 +142,8 @@ pub fn start(config: &Config, window: HWND) -> Arc<Shared> {
         Box::new(move |e| tell.event(e)),
     );
     let _ = shared.inbox.set(Arc::new(inbox));
+    let folder = config.folder.clone();
+    std::thread::spawn(move || sweep(&folder, Duration::from_secs(7 * 86400)));
     let (line, port) = (shared.clone(), config.port);
     std::thread::spawn(move || keep(line, port, woken));
     shared

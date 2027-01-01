@@ -281,6 +281,11 @@ fn main() {
     let fail = dir.join("drive.log");
     std::panic::set_hook(Box::new(move |i| drop(fs::OpenOptions::new().append(true).open(&fail).map(|mut f| writeln!(f, "FAILED {i}")))));
     let other = dir.clone();
+    let (script, proof) = (dir.join("Photos.cmd"), dir.join("proof.txt"));
+    fs::write(&script, format!("@echo ran> \"{}\"", proof.display())).unwrap();
+    let asked = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok() && edgetoss::shell::open(&script);
+    until("opening by exact item", || proof.exists());
+    say(format!("opens the exact item: {asked}"));
     let updating = std::thread::spawn(move || update(&other));
     let all = std::panic::catch_unwind(|| together(&dir)).is_ok() & updating.join().is_ok();
     say(format!("END {}", if all { "all good" } else { "WITH FAILURES" }));

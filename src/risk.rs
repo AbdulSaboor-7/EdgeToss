@@ -10,6 +10,7 @@ use windows::core::HSTRING;
 const RUNS: &str = " exe com scr pif cpl msi msp mst msu msix msixbundle appx appxbundle appinstaller jar jnlp dll ocx sys drv \
     bat cmd ps1 psm1 psd1 ps1xml psc1 cdxml vbs vbe js jse ws wsf wsc wsh hta sct reg inf py pyw pyc pyz pyzw sh pl rb php ahk au3 \
     lnk url scf website library-ms search-ms searchconnector-ms settingcontent-ms appref-ms application xbap rdp wsb chm hlp msc \
+    ppkg appcontent-ms shb shs msh mshxml ps2 vb prg fxp ksh csh ins isp printerexport webpnp msstyles \
     diagcab diagpkg gadget theme themepack deskthemepack xll wll iqy oqy dqy rqy slk udl vsix mdb mde accde ade adp \
     iso img vhd vhdx udf ";
 

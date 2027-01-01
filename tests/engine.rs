@@ -238,3 +238,20 @@ fn says_who_is_there_and_measures_speed() {
     s.send(s.at, ID, &[file]).unwrap();
     println!("400 MB in {:?}", clock.elapsed());
 }
+
+#[test]
+fn only_old_unfinished_transfers_are_swept() {
+    use edgetoss::receive::sweep;
+    use std::time::Duration;
+    let s = side(|_| None);
+    let file = s.file("big.bin", 3_000_000);
+    s.send(s.at, "99887766aabbccdd", &[s.file("done.bin", 10)]).unwrap();
+    let _ = s.send(bad_line(s.at, 1_500_000, false), ID, &[file]);
+    std::thread::sleep(Duration::from_millis(300));
+    fs::create_dir_all(s.got(".arriving/my own folder")).unwrap();
+    sweep(&s.root.join("in"), Duration::from_secs(60));
+    assert!(s.got(&format!(".arriving/{ID}/big.bin")).exists(), "still fresh");
+    sweep(&s.root.join("in"), Duration::from_millis(100));
+    assert!(!s.got(&format!(".arriving/{ID}")).exists());
+    assert!(s.got("done.bin").exists() && s.got(".arriving/my own folder").exists());
+}

@@ -16,7 +16,7 @@ fn zone(path: &Path) -> Option<String> {
 fn knows_what_can_run() {
     for name in [
         "setup.exe", "A.EXE", "run.bat", "x.cmd", "x.ps1", "x.vbs", "x.js", "x.hta", "x.msi", "x.msix", "x.appinstaller", "x.jar", "x.py",
-        "Chrome.lnk", "x.url", "x.scr", "x.reg", "x.rdp", "x.iso", "x.vhdx", "x.chm", "x.xll", "x.search-ms", "photo.jpg.exe", "x.wsb",
+        "Chrome.lnk", "x.url", "x.scr", "x.reg", "x.rdp", "x.iso", "x.vhdx", "x.chm", "x.xll", "x.search-ms", "x.ppkg", "photo.jpg.exe", "x.wsb",
     ] {
         assert!(risk::runs(Path::new(name)) && risk::needs_mark(Path::new(name)), "{name}");
     }

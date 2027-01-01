@@ -276,6 +276,28 @@ impl Inbox {
     }
 }
 
+/// Removes what is left of transfers nobody has continued for a week, such as
+/// cancelled ones. Only ever looks at unfinished files.
+pub fn sweep(folder: &Path, age: Duration) {
+    fn newest(path: &Path) -> Option<std::time::SystemTime> {
+        let about = fs::symlink_metadata(path).ok()?;
+        let inside = if about.is_dir() { fs::read_dir(path).ok()?.flatten().filter_map(|e| newest(&e.path())).max() } else { None };
+        about.modified().ok().max(inside)
+    }
+    let people = fs::read_dir(folder).into_iter().flatten().flatten();
+    for person in people.filter(|p| p.file_name().to_string_lossy().starts_with("From ")) {
+        let arriving = person.path().join(".arriving");
+        for half in fs::read_dir(&arriving).into_iter().flatten().flatten() {
+            let ours = half.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_hexdigit());
+            let old = newest(&half.path()).and_then(|t| t.elapsed().ok()).is_some_and(|t| t > age);
+            if ours && old {
+                let _ = fs::remove_dir_all(half.path());
+            }
+        }
+        let _ = fs::remove_dir(&arriving);
+    }
+}
+
 /// Replaces a file in one step, so a power cut never leaves half of it.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let fresh = path.with_extension("new");

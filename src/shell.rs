@@ -178,8 +178,30 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+/// Opens exactly this file or folder. Given only a name, Windows may run
+/// "Photos.exe" when asked for the folder "Photos" beside it.
 pub fn open(path: &Path) -> bool {
-    unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide(path).as_ptr()), None, None, SW_SHOWNORMAL).0 as usize > 32 }
+    let item = Ids::of(&[path.to_path_buf()]);
+    let Some(id) = item.0.first() else { return false };
+    let mut what = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_IDLIST,
+        lpVerb: w!("open"),
+        nShow: SW_SHOWNORMAL.0,
+        lpIDList: *id as _,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut what).is_ok() }
+}
+
+/// What `open` would open.
+pub fn exact(path: &Path) -> Option<PathBuf> {
+    let item = Ids::of(&[path.to_path_buf()]);
+    let mut name = [0; 260];
+    unsafe { SHGetPathFromIDListW(*item.0.first()?, &mut name).as_bool() }.then(|| {
+        let length = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+        PathBuf::from(std::ffi::OsString::from_wide(&name[..length]))
+    })
 }
 
 struct Ids(Vec<*mut ITEMIDLIST>);
