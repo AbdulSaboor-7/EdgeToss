@@ -1,0 +1,3 @@
+# Needs nothing installed: the C runtime is inside the program.
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]
