@@ -11,10 +11,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use toss::outbox::{Item, State};
-use toss::receive::{Arrival, now};
-use toss::scene::*;
-use toss::{send, shell};
+use edgetoss::outbox::{Item, State};
+use edgetoss::pairing::{Link, Paired};
+use edgetoss::receive::{Arrival, now};
+use edgetoss::scene::*;
+use edgetoss::tailnet::Found;
+use edgetoss::{risk, send, shell};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
@@ -73,6 +75,9 @@ enum Thing {
     Out(Item),
     In(Arrival),
     Coming { from: String, title: String, done: u64, total: u64, id: String },
+    /// The laptop we are paired with.
+    Ours(Paired),
+    Laptop(Found),
 }
 
 #[derive(Clone, PartialEq)]
@@ -81,6 +86,10 @@ enum Card {
     Recent,
     /// Just these arrivals, shown the moment they land.
     New(Vec<String>),
+    /// Laptops to pair with.
+    Choose,
+    /// Another laptop asks to pair.
+    Asked,
 }
 
 /// What to do once the app state is no longer borrowed: these can run their
@@ -109,6 +118,7 @@ struct App {
     card_in: Spring,
     tick: Spring,
     label: String,
+    heading: String,
     message: Option<(String, Instant)>,
     tick_until: Instant,
     card: Card,
@@ -124,6 +134,12 @@ struct App {
     states: HashMap<String, State>,
     speeds: HashMap<String, (Instant, u64, f64)>,
     shortcut: bool,
+    /// Who we belonged with, to notice when that changes.
+    paired: Option<Paired>,
+    /// The list to choose from has been offered once.
+    offered: bool,
+    /// The request that was shown last.
+    asked: Option<String>,
     hidden: bool,
     last: Instant,
     quick: bool,
@@ -155,28 +171,74 @@ fn percent(done: u64, total: u64) -> f32 {
 
 impl App {
     fn who(&self) -> String {
-        self.shared.peer_name.lock().unwrap().clone()
+        self.shared.pairing().paired().map(|p| p.name).unwrap_or_default()
     }
 
     fn online(&self) -> bool {
-        self.shared.online.load(Ordering::Relaxed)
+        *self.shared.link.lock().unwrap() == Link::On
     }
 
     fn say(&mut self, text: String, time: f32) {
         self.message = Some((text, seconds(time)));
     }
 
+    fn show(&mut self, card: Card, time: f32) {
+        self.card = card;
+        self.card_until = seconds(time);
+        self.message = None;
+        let choosing = self.card == Card::Choose;
+        if self.shared.choosing.swap(choosing, Ordering::Relaxed) != choosing && choosing {
+            self.shared.hurry();
+        }
+    }
+
+    /// Pairing: what is new, and what should be on screen because of it.
+    fn pairing_news(&mut self) {
+        let pairing = self.shared.pairing().clone();
+        let paired = pairing.paired();
+        let id = |p: &Option<Paired>| p.as_ref().map(|p| p.id.clone());
+        if id(&paired) != id(&self.paired) {
+            // Not when 0.1.0 only knew the address of the same laptop.
+            if let (Some(now), false) = (&paired, self.paired.as_ref().is_some_and(|p| p.id.starts_with("at:"))) {
+                self.card = Card::Closed;
+                self.tick_until = seconds(3.0);
+                self.say(format!("Paired with {}", now.name), 3.0);
+            }
+        }
+        self.paired = paired;
+        match pairing.request() {
+            Some(who) if self.asked.as_ref() != Some(&who.device.id) => {
+                self.asked = Some(who.device.id);
+                self.show(Card::Asked, 120.0);
+            }
+            None => {
+                self.asked = None;
+                if self.card == Card::Asked {
+                    self.card = Card::Closed;
+                }
+            }
+            _ => {}
+        }
+        if self.paired.is_none() && !self.offered && !self.shared.found.lock().unwrap().is_empty() && self.card == Card::Closed {
+            self.offered = true;
+            self.show(Card::Choose, 120.0);
+        }
+    }
+
     fn send(&mut self, files: Vec<PathBuf>, ours: bool) {
         if files.is_empty() {
             return;
         }
-        let who = self.who();
-        if who.is_empty() {
-            self.say("Queued. Start Toss on the other laptop".into(), 4.0);
-        } else if !self.online() {
-            self.say(format!("{who} is offline. It sends by itself later"), 4.0);
+        let Some(to) = self.shared.pairing().paired() else {
+            // It goes to whoever is chosen now.
+            self.shared.outbox().add(files, ours, "", "");
+            self.show(Card::Choose, 60.0);
+            return;
+        };
+        if !self.online() {
+            self.say(format!("{} is offline. It sends by itself later", to.name), 4.0);
         }
-        self.shared.outbox().add(files, ours);
+        self.shared.outbox().add(files, ours, &to.id, &to.name);
     }
 
     fn shortcut(&mut self) {
@@ -194,12 +256,13 @@ impl App {
 
     /// Something changed in the background: work out what is worth saying.
     fn news(&mut self) {
-        let who = self.who();
+        self.pairing_news();
         for item in self.shared.outbox().items() {
             let before = self.states.insert(item.id.clone(), item.state.clone());
             if before.as_ref() == Some(&item.state) {
                 continue;
             }
+            let who = item.to_name.clone();
             match &item.state {
                 State::Saved => {
                     self.tick_until = seconds(2.4);
@@ -244,13 +307,36 @@ impl App {
     }
 
     fn row(&mut self, thing: &Thing) -> Row {
-        let who = self.who();
-        let who = if who.is_empty() { "the other".to_string() } else { format!("{who}'s") };
         let row = Row {
             title: String::new(), note: String::new(), tone: Tone::Quiet, incoming: false, unread: false, progress: None,
-            action: Some(ICON_OPEN_FOLDER),
+            action: Some(ICON_OPEN_FOLDER), letter: None, button: None,
         };
+        let first = |name: &str| name.chars().next().map(|c| c.to_uppercase().to_string());
+        let pairing = self.shared.pairing().clone();
         match thing {
+            Thing::Ours(p) => {
+                let gone = *self.shared.link.lock().unwrap() == Link::LetGo;
+                let asking = pairing.asking().is_some_and(|a| a.device.id == p.id);
+                let row = Row { title: p.name.clone(), letter: first(&p.name), incoming: true, ..row };
+                match (gone, asking) {
+                    (true, true) => Row { note: format!("Waiting for {} to accept", p.name), action: Some(ICON_CANCEL), ..row },
+                    (true, false) => Row { note: "No longer paired with you".into(), button: Some("Pair".into()), ..row },
+                    _ => Row { note: "Paired now".into(), action: Some(ICON_DONE), ..row },
+                }
+            }
+            Thing::Laptop(f) => {
+                let id = Some(&f.device.id);
+                let row = Row { title: f.name.clone(), letter: first(&f.name), incoming: true, ..row };
+                if self.card == Card::Asked {
+                    Row { note: f.device.machine.clone(), action: None, ..row }
+                } else if pairing.asking().as_ref().map(|a| &a.device.id) == id {
+                    Row { note: format!("Waiting for {} to accept", f.name), action: Some(ICON_CANCEL), ..row }
+                } else if pairing.declined().as_ref() == id {
+                    Row { note: format!("{} did not accept", f.name), button: Some("Pair".into()), ..row }
+                } else {
+                    Row { note: f.device.machine.clone(), button: Some("Pair".into()), ..row }
+                }
+            }
             Thing::Coming { from, title, done, total, id } => {
                 let part = percent(*done, *total);
                 let note = format!("From {from}, {:.0}%{}", part * 100.0, self.speed(id, *done));
@@ -264,9 +350,17 @@ impl App {
             }
             Thing::Out(i) => {
                 let title = i.title.clone();
+                let who = if i.to_name.is_empty() { "the other".to_string() } else { format!("{}'s", i.to_name) };
                 match &i.state {
                     State::Waiting => {
-                        Row { title, note: format!("Waiting for {who} laptop"), action: Some(ICON_CANCEL), ..row }
+                        let note = if i.to.is_empty() {
+                            "Waiting until you pair".into()
+                        } else if pairing.paired().is_some_and(|p| p.id != i.to && !i.to.starts_with("at:")) {
+                            format!("Waiting for {}, not paired now", i.to_name)
+                        } else {
+                            format!("Waiting for {who} laptop")
+                        };
+                        Row { title, note, action: Some(ICON_CANCEL), ..row }
                     }
                     State::Sending => {
                         let part = percent(i.done, i.total);
@@ -286,6 +380,18 @@ impl App {
     }
 
     fn collect(&self) -> Vec<Thing> {
+        let pairing = self.shared.pairing();
+        if self.card == Card::Asked {
+            return pairing.request().map(Thing::Laptop).into_iter().collect();
+        }
+        if self.card == Card::Choose {
+            let (paired, asking) = (pairing.paired(), pairing.asking());
+            let mut found = self.shared.found.lock().unwrap().clone();
+            // Keep the one we are asking in the list if it stops answering.
+            found.extend(asking.filter(|a| !found.iter().any(|f| f.device.id == a.device.id)));
+            found.retain(|f| paired.as_ref().is_none_or(|p| p.id != f.device.id));
+            return paired.map(Thing::Ours).into_iter().chain(found.into_iter().map(Thing::Laptop)).take(ROWS).collect();
+        }
         let arrivals = self.shared.inbox().arrivals();
         if let Card::New(ids) = &self.card {
             return arrivals.into_iter().rev().filter(|a| ids.contains(&a.id)).take(ROWS).map(Thing::In).collect();
@@ -330,6 +436,7 @@ impl App {
         if self.card != Card::Closed && clock > self.card_until && !self.inside {
             self.card = Card::Closed;
         }
+        self.shared.choosing.store(self.card == Card::Choose, Ordering::Relaxed);
         if self.message.as_ref().is_some_and(|m| clock > m.1) {
             self.message = None;
         }
@@ -357,9 +464,11 @@ impl App {
             Some(text.clone())
         } else if on_bubble {
             Some(match ring {
-                _ if who.is_empty() => "Looking for the other laptop".into(),
+                _ if self.shared.pairing().request().is_some() => "Someone wants to pair".into(),
+                _ if who.is_empty() => "Click to pair".into(),
                 Some(part) => format!("{who}, {:.0}%", part * 100.0),
                 None if self.online() => who,
+                None if *self.shared.link.lock().unwrap() == Link::LetGo => format!("{who}, no longer paired with you"),
                 None => format!("{who}, offline"),
             })
         } else {
@@ -388,11 +497,35 @@ impl App {
     fn scene(&mut self) -> Scene {
         let things = self.things.clone();
         let rows = if self.card_in.at > 0.01 { things.iter().map(|t| self.row(t)).collect() } else { vec![] };
+        let (name, waiting) = (self.who(), |to: &str| {
+            self.shared.outbox().items().iter().filter(|i| i.to == to && i.state == State::Waiting).count()
+        });
+        let paired = self.paired.as_ref().map(|p| p.id.as_str());
+        let choices = (self.card == Card::Asked && !rows.is_empty()).then(|| ["Ignore".to_string(), "Accept".to_string()]);
+        let heading = match &self.card {
+            Card::Asked => things.first().map(|t| if let Thing::Laptop(f) = t { format!("{} wants to pair", f.name) } else { String::new() }),
+            Card::Choose if paired.is_some() => Some("Change laptop".into()),
+            Card::Choose => Some(["Looking for laptops", "Pair with this laptop?", "Which laptop?"][things.len().min(2)].into()),
+            _ => None,
+        };
+        // While a card slides away it keeps what it said.
+        if self.card != Card::Closed {
+            self.heading = heading.unwrap_or_default();
+        }
         let hint = match (&self.card, self.shortcut) {
+            (Card::Asked, _) if paired.is_some() => format!("This replaces {name}."),
+            (Card::Asked, _) => "You can then send files to each other.".into(),
+            (Card::Choose, _) if things.is_empty() => "Start EdgeToss on the other laptop.".into(),
+            (Card::Choose, _) => match paired.map_or(0, waiting) {
+                0 => "They must accept on that laptop.".into(),
+                1 => format!("1 file stays waiting for {name}."),
+                n => format!("{n} files stay waiting for {name}."),
+            },
             (_, true) => format!("Select files and press Ctrl + Alt + {}", self.config.shortcut),
             _ => "Drag files onto the circle to send".into(),
         };
-        let badge = self.shared.inbox().arrivals().iter().filter(|a| !a.opened).count();
+        let asked = self.shared.pairing().request().is_some() as usize;
+        let badge = self.shared.inbox().arrivals().iter().filter(|a| !a.opened).count() + asked;
         Scene {
             out: self.out.at,
             scale: self.scale.at,
@@ -403,7 +536,9 @@ impl App {
             badge,
             label: self.label.clone(),
             label_in: self.label_in.at,
+            heading: self.heading.clone(),
             rows,
+            choices,
             card_in: self.card_in.at,
             hint,
             hover: if self.inside { self.hover } else { Hit::Nothing },
@@ -541,7 +676,8 @@ impl App {
         unsafe { drop(ReleaseCapture()) };
         let Some((pressed, ..)) = self.press.take() else { return After::Nothing };
         if std::mem::take(&mut self.moving) {
-            self.config.save();
+            let height = self.config.height;
+            Config::change(&self.config.home, |c| c.height = height);
             return After::Nothing;
         }
         let (x, y) = self.point(l);
@@ -551,9 +687,15 @@ impl App {
         let mut after = After::Nothing;
         match pressed {
             Hit::Bubble => {
-                self.card = if self.card == Card::Recent { Card::Closed } else { Card::Recent };
-                self.card_until = seconds(5.0);
-                self.message = None;
+                let pairing = self.shared.pairing();
+                let (card, time) = if pairing.request().is_some() {
+                    (Card::Asked, 120.0)
+                } else if pairing.paired().is_none() {
+                    (Card::Choose, 60.0)
+                } else {
+                    (Card::Recent, 5.0)
+                };
+                self.show(if self.card == card { Card::Closed } else { card }, time);
             }
             Hit::Row(n) => match self.things.get(n).cloned() {
                 Some(Thing::In(a)) => after = After::Open(a),
@@ -561,7 +703,27 @@ impl App {
                 Some(Thing::Out(i)) => after = After::Reveal(i.paths),
                 _ => {}
             },
+            Hit::Choice(n) => {
+                let pairing = self.shared.pairing().clone();
+                if let Some(who) = pairing.request() {
+                    self.card = Card::Closed;
+                    if n == 1 {
+                        pairing.accept();
+                        self.say(format!("Pairing with {}", who.name), 6.0);
+                    } else {
+                        pairing.ignore();
+                    }
+                    self.shared.hurry();
+                }
+            }
             Hit::Action(n) => match self.things.get(n).cloned() {
+                Some(Thing::Laptop(f)) if self.card == Card::Choose => self.ask(f),
+                Some(Thing::Ours(p)) if *self.shared.link.lock().unwrap() == Link::LetGo => {
+                    let found = self.shared.found.lock().unwrap().iter().find(|f| f.device.id == p.id).cloned();
+                    if let Some(f) = found {
+                        self.ask(f);
+                    }
+                }
                 Some(Thing::In(a)) => {
                     self.opened(&a);
                     after = After::Reveal(a.paths);
@@ -576,13 +738,26 @@ impl App {
         after
     }
 
+    /// The button next to a laptop: asks it, or takes the question back.
+    fn ask(&mut self, who: Found) {
+        let pairing = self.shared.pairing().clone();
+        if pairing.asking().is_some_and(|a| a.device.id == who.device.id) {
+            pairing.cancel();
+        } else {
+            pairing.ask(who);
+        }
+        self.card_until = seconds(120.0);
+        self.shared.hurry();
+    }
+
     fn opened(&mut self, arrival: &Arrival) {
         if arrival.opened {
             return;
         }
         self.shared.inbox().open(&arrival.id);
-        if let (Some(at), id) = (*self.shared.peer.lock().unwrap(), arrival.id.clone()) {
-            std::thread::spawn(move || send::opened(at, &id));
+        let (pairing, id) = (self.shared.pairing().clone(), arrival.id.clone());
+        if let Some(to) = pairing.paired().filter(|p| arrival.from_id.is_empty() || p.id == arrival.from_id) {
+            std::thread::spawn(move || pairing.recent_line(&to.id).map(|line| send::opened(line, &id)));
         }
     }
 }
@@ -601,14 +776,18 @@ fn finish(window: HWND, after: After) {
             });
         }
         After::Open(arrival) => {
+            let program = matches!(arrival.paths.as_slice(), [one] if risk::runs(one));
             let done = match arrival.paths.as_slice() {
-                [one] => shell::open(one),
+                [one] if !program => shell::open(one),
                 many => shell::reveal(many),
             };
             with(|a| {
                 if done {
                     a.opened(&arrival);
                     a.card = Card::Closed;
+                    if program {
+                        a.say("It can run, so only its folder opens".into(), 4.0);
+                    }
                 } else {
                     a.card = Card::Closed;
                     a.say("It was moved or deleted".into(), 3.0);
@@ -637,10 +816,12 @@ fn menu(window: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open received files"));
+        let _ = AppendMenuW(menu, MF_STRING, 5, w!("Change laptop..."));
         let _ = AppendMenuW(menu, if startup { MF_CHECKED } else { MF_STRING }, 2, w!("Start with Windows"));
         let _ = AppendMenuW(menu, MF_STRING, 3, w!("Settings file"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit Toss"));
+        let _ = AppendMenuW(menu, MF_STRING, 6, w!("Uninstall EdgeToss..."));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit EdgeToss"));
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
         let _ = SetForegroundWindow(window);
@@ -651,9 +832,19 @@ fn menu(window: HWND) {
                 let _ = std::fs::create_dir_all(&folder);
                 shell::open(&folder);
             }
-            2 => setup::start_with_windows(!startup),
+            2 => setup::start_with_windows(!startup, &home),
             3 => drop(shell::open(&home.join("settings.json"))),
             4 => drop(DestroyWindow(window)),
+            5 => drop(with(|a| {
+                a.show(Card::Choose, 60.0);
+                a.refresh()
+            })),
+            6 => {
+                let text = w!("Remove EdgeToss, its settings and its lists from this laptop?\n\nReceived files stay where they are. Files still waiting to be sent will not be sent.");
+                if MessageBoxW(None, text, w!("Uninstall EdgeToss"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES {
+                    setup::uninstall(&home);
+                }
+            }
             _ => {}
         }
     }
@@ -763,9 +954,9 @@ unsafe extern "system" fn handle(window: HWND, message: u32, wp: WPARAM, lp: LPA
         }
         WM_SHOT => {
             with(|a| {
-                if a.config.testing {
+                if let Some(root) = &a.config.test {
                     let name = format!("shot-{}-{}x{}.bgra", wp.0, a.canvas.width, a.canvas.height);
-                    let _ = std::fs::write(a.config.home.join(name), a.canvas.pixels());
+                    let _ = std::fs::write(root.join(name), a.canvas.pixels());
                 }
             });
             After::Nothing
@@ -775,7 +966,9 @@ unsafe extern "system" fn handle(window: HWND, message: u32, wp: WPARAM, lp: LPA
             with(|a| {
                 a.inside = false;
                 a.hover = Hit::Nothing;
-                a.card_until = a.card_until.min(seconds(1.2)).max(seconds(0.6));
+                if !matches!(a.card, Card::Choose | Card::Asked) {
+                    a.card_until = a.card_until.min(seconds(1.2)).max(seconds(0.6));
+                }
                 a.refresh()
             });
             After::Nothing
@@ -818,13 +1011,13 @@ fn main() -> Result<()> {
             lpfnWndProc: Some(handle),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("TossWindow"),
+            lpszClassName: setup::CLASS,
             ..Default::default()
         };
         RegisterClassW(&class);
         let window = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            w!("TossWindow"),
+            setup::CLASS,
             &HSTRING::from(config.home.as_path()),
             WS_POPUP, 0, 0, 10, 10, None, None, Some(instance.into()), None,
         )?;
@@ -832,17 +1025,18 @@ fn main() -> Result<()> {
         let key = config.shortcut.chars().next().unwrap_or('S').to_ascii_uppercase();
         let shortcut = RegisterHotKey(Some(window), 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key as u32).is_ok();
         let states = shared.outbox().items().into_iter().map(|i| (i.id, i.state)).collect();
+        let paired = shared.pairing().paired();
         let long_ago = Instant::now();
         let mut app = App {
             window, shared, config, painter: Painter::new()?, canvas: Canvas::new(1.0)?, zoom: 1.0, origin: POINT::default(),
             visible: (0.0, H), screen: RECT::default(), out: Spring::new(0.0), scale: Spring::new(1.0), label_in: Spring::new(0.0),
-            card_in: Spring::new(0.0), tick: Spring::new(0.0), label: String::new(), message: None, tick_until: long_ago,
+            card_in: Spring::new(0.0), tick: Spring::new(0.0), label: String::new(), heading: String::new(), message: None, tick_until: long_ago,
             card: Card::Closed, card_until: long_ago, things: vec![], hover: Hit::Nothing, inside: false, press: None, moving: false,
-            drag: None, drag_seen: None, own_drag: false, states, speeds: HashMap::new(), shortcut, hidden: false, last: long_ago, quick: false,
+            drag: None, drag_seen: None, own_drag: false, states, speeds: HashMap::new(), shortcut, paired, offered: false, asked: None, hidden: false, last: long_ago, quick: false,
         };
         app.place();
-        if app.config.first {
-            app.say("Toss is ready. Drop files here".into(), 8.0);
+        if app.paired.is_none() {
+            app.say("Looking for the other laptop".into(), 8.0);
         }
         app.refresh();
         APP.with(|a| *a.borrow_mut() = Some(app));

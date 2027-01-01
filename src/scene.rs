@@ -17,10 +17,13 @@ const CARD_W: f32 = 296.0;
 const ROW: f32 = 54.0;
 const HINT: f32 = 32.0;
 const PAD: f32 = 6.0;
+const HEADING: f32 = 34.0;
+const CHOICES: f32 = 42.0;
+const BUTTON: f32 = 58.0;
 
 pub const ICON_OPEN_FOLDER: char = '\u{E8B7}';
 pub const ICON_CANCEL: char = '\u{E711}';
-pub const ICON_RETRY: char = '\u{E72C}';
+pub const ICON_DONE: char = '\u{E73E}';
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tone {
@@ -38,6 +41,10 @@ pub struct Row {
     pub unread: bool,
     pub progress: Option<f32>,
     pub action: Option<char>,
+    /// A person's first letter, in place of an arrow.
+    pub letter: Option<String>,
+    /// A button with words, in place of the small icon.
+    pub button: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -47,6 +54,7 @@ pub enum Hit {
     Card,
     Row(usize),
     Action(usize),
+    Choice(usize),
 }
 
 pub struct Scene {
@@ -60,7 +68,10 @@ pub struct Scene {
     pub badge: usize,
     pub label: String,
     pub label_in: f32,
+    pub heading: String,
     pub rows: Vec<Row>,
+    /// Two buttons under the rows, the second one in colour.
+    pub choices: Option<[String; 2]>,
     pub card_in: f32,
     pub hint: String,
     pub hover: Hit,
@@ -71,9 +82,21 @@ pub struct Scene {
 
 impl Scene {
     fn card(&self) -> (f32, f32) {
-        let height = self.rows.len() as f32 * ROW + HINT + PAD * 2.0;
+        let choices = if self.choices.is_some() { CHOICES } else { 0.0 };
+        let height = self.heading() + self.rows.len() as f32 * ROW + choices + HINT + PAD * 2.0;
         let top = (MIDDLE - height / 2.0).min(self.visible.1 - height - 8.0).max(self.visible.0 + 8.0);
         (top, height)
+    }
+
+    fn heading(&self) -> f32 {
+        if self.heading.is_empty() { 0.0 } else { HEADING }
+    }
+
+    /// Where the two buttons are: left, right, and how high.
+    fn choice(&self, n: usize, left: f32, right: f32) -> (f32, f32) {
+        let (from, to) = (left + PAD + 9.0, right - PAD - 9.0);
+        let wide = (to - from - 8.0) / 2.0;
+        if n == 0 { (from, from + wide) } else { (to - wide, to) }
     }
 
     fn bubble_x(&self) -> f32 {
@@ -89,11 +112,20 @@ impl Scene {
         if self.card_in < 0.5 || x < CARD_RIGHT - CARD_W || x > CARD_RIGHT || y < top || y > top + height {
             return Hit::Nothing;
         }
-        let row = (y - top - PAD) / ROW;
+        let row = (y - top - PAD - self.heading()) / ROW;
+        let under = (row - self.rows.len() as f32) * ROW;
+        if self.choices.is_some() && (0.0..CHOICES).contains(&under) {
+            let inside = |n: &usize| {
+                let (from, to) = self.choice(*n, CARD_RIGHT - CARD_W, CARD_RIGHT);
+                (from..to).contains(&x)
+            };
+            return [0, 1].iter().find(|n| inside(n)).map_or(Hit::Card, |n| Hit::Choice(*n));
+        }
         if row < 0.0 || row as usize >= self.rows.len() {
             return Hit::Card;
         }
-        if x > CARD_RIGHT - 44.0 && self.rows[row as usize].action.is_some() {
+        let wide = if self.rows[row as usize].button.is_some() { BUTTON + 18.0 } else { 44.0 };
+        if x > CARD_RIGHT - wide && (self.rows[row as usize].action.is_some() || wide > 44.0) {
             Hit::Action(row as usize)
         } else {
             Hit::Row(row as usize)
@@ -110,6 +142,7 @@ struct Ink {
 }
 
 const ACCENT: u32 = 0x3E7BFA;
+const ACCENT_HOT: u32 = 0x5A8FFF;
 const GREEN: u32 = 0x2FB36D;
 const RED: u32 = 0xE5534B;
 const GREY: u32 = 0x8A8F98;
@@ -132,6 +165,8 @@ pub struct Painter {
     note: IDWriteTextFormat,
     letter: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    initial: IDWriteTextFormat,
+    words: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     big_icon: IDWriteTextFormat,
 }
@@ -168,6 +203,8 @@ impl Painter {
                 note: format(false, 12.0, DWRITE_FONT_WEIGHT_NORMAL, false)?,
                 letter: format(false, 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)?,
                 small: format(false, 10.5, DWRITE_FONT_WEIGHT_BOLD, true)?,
+                initial: format(false, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)?,
+                words: format(false, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)?,
                 icon: format(true, 14.0, DWRITE_FONT_WEIGHT_NORMAL, true)?,
                 big_icon: format(true, 18.0, DWRITE_FONT_WEIGHT_NORMAL, true)?,
                 factory,
@@ -264,8 +301,12 @@ impl Painter {
         let slide = (1.0 - scene.card_in) * 14.0;
         let (left, right) = (CARD_RIGHT - CARD_W + slide, CARD_RIGHT + slide);
         self.panel(rect(left, top, right, top + height), 14.0, ink, a);
+        let rows = top + PAD + scene.heading();
+        if !scene.heading.is_empty() {
+            self.text(&scene.heading, &self.title, rect(left + 18.0, top + PAD + 2.0, right - 14.0, rows), ink.text, a);
+        }
         for (n, row) in scene.rows.iter().enumerate() {
-            let y = top + PAD + n as f32 * ROW;
+            let y = rows + n as f32 * ROW;
             if scene.hover == Hit::Row(n) || scene.hover == Hit::Action(n) {
                 self.fill(rect(left + PAD, y, right - PAD, y + ROW), 9.0, ink.hover, 0.06 * a);
             }
@@ -277,11 +318,19 @@ impl Painter {
                 _ => ("\u{E898}", GREY),
             };
             self.circle(x, mid, 15.0, tint, 0.15 * a);
-            self.text(glyph, &self.icon, rect(x - 15.0, mid - 15.0, x + 15.0, mid + 15.0), tint, a);
+            let spot = rect(x - 15.0, mid - 15.0, x + 15.0, mid + 15.0);
+            match &row.letter {
+                Some(letter) => self.text(letter, &self.initial, spot, if scene.dark { 0x8FB2FF } else { tint }, a),
+                None => self.text(glyph, &self.icon, spot, tint, a),
+            }
             if row.unread {
                 self.circle(x + 11.5, mid - 10.5, 4.5, ACCENT, a);
             }
-            let end = if row.action.is_some() { right - 46.0 } else { right - 16.0 };
+            let end = match (&row.button, row.action) {
+                (Some(_), _) => right - BUTTON - 22.0,
+                (None, Some(_)) => right - 46.0,
+                _ => right - 16.0,
+            };
             self.text(&row.title, &self.title, rect(left + 52.0, y + 7.0, end, y + 27.0), ink.text, a);
             let note_ink = if row.tone == Tone::Bad { RED } else { ink.soft };
             self.text(&row.note, &self.note, rect(left + 52.0, y + 25.0, end, y + 44.0), note_ink, a);
@@ -291,13 +340,16 @@ impl Painter {
                 let to = left + 52.0 + (end - left - 52.0) * progress.clamp(0.0, 1.0);
                 self.fill(rect(left + 52.0, y, to.max(left + 55.0), y + 3.0), 1.5, ACCENT, a);
             }
-            if let Some(action) = row.action {
+            if let Some(words) = &row.button {
+                let at = rect(right - PAD - 8.0 - BUTTON, mid - 15.0, right - PAD - 8.0, mid + 15.0);
+                self.button(words, at, true, scene.hover == Hit::Action(n), ink, a);
+            } else if let Some(action) = row.action {
                 let x = right - 27.0;
-                let hot = scene.hover == Hit::Action(n);
+                let hot = scene.hover == Hit::Action(n) && action != ICON_DONE;
                 if hot {
                     self.circle(x, mid, 15.0, ink.hover, 0.09 * a);
                 }
-                let strong = if hot { ink.text } else { ink.soft };
+                let strong = if action == ICON_DONE { GREEN } else if hot { ink.text } else { ink.soft };
                 if action == ICON_OPEN_FOLDER {
                     self.folder(x, mid, strong, if hot { 0.10 } else { 0.0 }, a);
                 } else {
@@ -305,8 +357,24 @@ impl Painter {
                 }
             }
         }
-        let y = top + PAD + scene.rows.len() as f32 * ROW;
+        let mut y = rows + scene.rows.len() as f32 * ROW;
+        if let Some(choices) = &scene.choices {
+            for (n, words) in choices.iter().enumerate() {
+                let (from, to) = scene.choice(n, left, right);
+                self.button(words, rect(from, y + 5.0, to, y + 37.0), n == 1, scene.hover == Hit::Choice(n), ink, a);
+            }
+            y += CHOICES;
+        }
         self.text(&scene.hint, &self.note, rect(left + 18.0, y, right - 14.0, y + HINT), ink.soft, a);
+    }
+
+    fn button(&self, words: &str, at: D2D_RECT_F, strong: bool, hot: bool, ink: &Ink, a: f32) {
+        if strong {
+            self.fill(at, 7.0, if hot { ACCENT_HOT } else { ACCENT }, a);
+        } else {
+            self.fill(at, 7.0, ink.hover, if hot { 0.15 } else { 0.09 } * a);
+        }
+        self.text(words, &self.words, at, if strong { 0xFFFFFF } else { ink.text }, a);
     }
 
     fn label(&self, scene: &Scene, ink: &Ink) -> Result<()> {

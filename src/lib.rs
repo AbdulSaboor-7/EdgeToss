@@ -1,5 +1,8 @@
+pub mod moving;
 pub mod outbox;
+pub mod pairing;
 pub mod receive;
+pub mod risk;
 pub mod scene;
 pub mod send;
 pub mod shell;

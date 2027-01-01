@@ -1,12 +1,32 @@
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use toss::receive::{Event, Inbox, tailnet_only};
-use toss::send::{self, Problem};
-use toss::wire::{self, Answer, Entry, Hello, Offer};
+use edgetoss::receive::{Event, Gate, Inbox, Who};
+use edgetoss::send::{self, Line, Problem};
+use edgetoss::tailnet::Device;
+use edgetoss::wire::{self, Answer, Entry, Hello, Offer};
+
+/// Lets everyone in: who may send is tested in pairing.rs.
+struct Open;
+
+impl Gate for Open {
+    fn likely(&self, _: IpAddr) -> bool {
+        true
+    }
+    fn who(&self, _: IpAddr) -> Who {
+        Who::Paired("n1".into())
+    }
+    fn pair(&self, _: Device, _: String) -> Answer {
+        Answer::Asked
+    }
+}
+
+fn line(to: SocketAddr) -> Line {
+    Line { from: [127, 0, 0, 1].into(), to }
+}
 
 struct Side {
     root: PathBuf,
@@ -17,7 +37,7 @@ struct Side {
 fn side(free: fn(&Path) -> Option<u64>) -> Side {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!("toss-test-{}-{n}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("edgetoss-test-{}-{n}", std::process::id()));
     fs::create_dir_all(root.join("out")).unwrap();
     let events = Arc::new(Mutex::new(vec![]));
     let log = events.clone();
@@ -25,7 +45,7 @@ fn side(free: fn(&Path) -> Option<u64>) -> Side {
         "Brother".into(),
         root.join("in"),
         root.join("history.json"),
-        |ip| ip.is_loopback(),
+        Arc::new(Open),
         free,
         Box::new(move |e| log.lock().unwrap().push(e)),
     );
@@ -55,7 +75,7 @@ impl Side {
         self.root.join("in").join("From Sam").join(name)
     }
     fn send(&self, to: SocketAddr, id: &str, paths: &[PathBuf]) -> Result<(), Problem> {
-        send::send(to, id, "Sam", paths, |_, _| true)
+        send::send(line(to), id, "Sam", paths, |_, _| true)
     }
     fn arrived(&self) -> usize {
         self.events.lock().unwrap().iter().filter(|e| matches!(e, Event::Arrived(_))).count()
@@ -134,7 +154,7 @@ fn a_dropped_line_carries_on() {
     assert!(matches!(s.send(bad_line(s.at, 7_000_000, false), ID, &files), Err(Problem::Later(_))));
     std::thread::sleep(std::time::Duration::from_millis(300));
     let mut first = None;
-    send::send(s.at, ID, "Sam", &files, |done, _| {
+    send::send(line(s.at), ID, "Sam", &files, |done, _| {
         first.get_or_insert(done);
         true
     })
@@ -205,16 +225,14 @@ fn names_cannot_escape_the_folder() {
         wire::put(&mut stream, &Hello::Offer(Offer { id: ID.into(), from: "x".into(), entries })).unwrap();
         assert!(matches!(wire::get(&mut stream).unwrap(), Answer::Refused { .. }), "{path}");
     }
-    assert!(tailnet_only("100.101.102.103".parse().unwrap()));
-    assert!(!tailnet_only("192.168.1.20".parse().unwrap()) && !tailnet_only("100.128.0.1".parse().unwrap()));
 }
 
 #[test]
 fn says_who_is_there_and_measures_speed() {
     let s = side(|_| None);
-    assert_eq!(send::ping(s.at).unwrap(), "Brother");
-    send::opened(s.at, ID).unwrap();
-    assert!(s.events.lock().unwrap().iter().any(|e| matches!(e, Event::Opened { id } if id == ID)));
+    assert_eq!(send::ping(line(s.at)).unwrap(), ("Brother".into(), true));
+    send::opened(line(s.at), ID).unwrap();
+    assert!(s.events.lock().unwrap().iter().any(|e| matches!(e, Event::Opened { id, .. } if id == ID)));
     let file = s.file("large.bin", 400_000_000);
     let clock = std::time::Instant::now();
     s.send(s.at, ID, &[file]).unwrap();

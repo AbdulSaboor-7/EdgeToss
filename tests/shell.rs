@@ -1,11 +1,11 @@
 use std::path::PathBuf;
-use toss::shell;
+use edgetoss::shell;
 use windows::Win32::System::Ole::OleInitialize;
 
 #[test]
 fn files_survive_a_drag() {
     unsafe { OleInitialize(None).unwrap() };
-    let root = std::env::temp_dir().join(format!("toss-shell-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("edgetoss-shell-{}", std::process::id()));
     std::fs::create_dir_all(root.join("فولڈر")).unwrap();
     std::fs::write(root.join("a b.txt"), "x").unwrap();
     let paths: Vec<PathBuf> = vec![root.join("a b.txt"), root.join("فولڈر")];

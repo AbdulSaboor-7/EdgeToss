@@ -1,4 +1,6 @@
-use crate::wire::{self, Answer, CHUNK, Entry, Hello, MAGIC, Offer};
+use crate::risk;
+use crate::tailnet::Device;
+use crate::wire::{self, Answer, CHUNK, Entry, Hello, MAGIC, MAX_MESSAGE, Offer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -15,15 +17,20 @@ pub enum Event {
     Paused { id: String },
     Arrived(Arrival),
     /// The other side opened what we sent.
-    Opened { id: String },
-    /// The other laptop is there.
+    Opened { id: String, by: String },
+    /// Our laptop is there.
     Seen,
+    /// Another laptop asked to pair.
+    Asked,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Arrival {
     pub id: String,
     pub from: String,
+    /// The Tailscale ID of the laptop that sent it.
+    #[serde(default)]
+    pub from_id: String,
     pub paths: Vec<PathBuf>,
     #[serde(default)]
     pub at: u64,
@@ -41,16 +48,30 @@ pub struct Inbox {
     pub folder: PathBuf,
     /// Remembers what has arrived, so a lost "saved" never makes a second copy.
     pub history: PathBuf,
-    pub allow: fn(IpAddr) -> bool,
+    gate: Arc<dyn Gate>,
+    /// Replaced in tests, to act like a disk that cannot store marks.
+    pub mark: fn(&Path) -> io::Result<()>,
     pub free_space: fn(&Path) -> Option<u64>,
     pub events: Box<dyn Fn(Event) + Send + Sync>,
     arrivals: Mutex<Vec<Arrival>>,
     active: Mutex<HashSet<String>>,
 }
 
-/// Only devices inside the Tailscale network.
-pub fn tailnet_only(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+#[derive(Debug, PartialEq)]
+pub enum Who {
+    /// The laptop we are paired with, and its Tailscale ID.
+    Paired(String),
+    Stranger(Device),
+    /// Tailscale does not know this address, or cannot tell right now.
+    Nobody,
+}
+
+/// Decides who may do what.
+pub trait Gate: Send + Sync {
+    /// A quick guess from memory. Never enough to let a file in.
+    fn likely(&self, ip: IpAddr) -> bool;
+    fn who(&self, ip: IpAddr) -> Who;
+    fn pair(&self, device: Device, name: String) -> Answer;
 }
 
 impl Inbox {
@@ -58,12 +79,12 @@ impl Inbox {
         name: String,
         folder: PathBuf,
         history: PathBuf,
-        allow: fn(IpAddr) -> bool,
+        gate: Arc<dyn Gate>,
         free_space: fn(&Path) -> Option<u64>,
         events: Box<dyn Fn(Event) + Send + Sync>,
     ) -> Self {
         let arrivals = fs::read(&history).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Inbox { name, folder, history, allow, free_space, events, arrivals: Mutex::new(arrivals), active: Mutex::default() }
+        Inbox { name, folder, history, gate, mark: risk::mark, free_space, events, arrivals: Mutex::new(arrivals), active: Mutex::default() }
     }
 
     pub fn arrivals(&self) -> Vec<Arrival> {
@@ -90,9 +111,6 @@ impl Inbox {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             };
-            if !stream.peer_addr().is_ok_and(|a| (self.allow)(a.ip())) {
-                continue;
-            }
             failures = 0;
             let inbox = self.clone();
             std::thread::spawn(move || {
@@ -110,26 +128,41 @@ impl Inbox {
         if &magic != MAGIC {
             return Ok(());
         }
-        let hello = wire::get(&mut stream)?;
-        (self.events)(Event::Seen);
-        match hello {
-            Hello::Ping => wire::put(&mut stream, &Answer::Pong { name: self.name.clone() }),
-            Hello::Opened { id } => {
-                (self.events)(Event::Opened { id });
+        let ip = stream.peer_addr()?.ip();
+        let likely = self.gate.likely(ip);
+        // A stranger has nothing long to say.
+        let hello = wire::get_up_to(&mut stream, if likely { MAX_MESSAGE } else { 4096 })?;
+        if likely {
+            (self.events)(Event::Seen);
+        }
+        if let Hello::Ping = hello {
+            return wire::put(&mut stream, &Answer::Pong { name: self.name.clone(), paired: likely });
+        }
+        // Everything else needs to know for certain who this is.
+        match (hello, self.gate.who(ip)) {
+            (Hello::Offer(offer), Who::Paired(id)) => self.take(stream, offer, &id),
+            (Hello::Opened { id }, Who::Paired(by)) => {
+                (self.events)(Event::Opened { id, by });
                 wire::put(&mut stream, &Answer::Saved)
             }
-            Hello::Offer(offer) => self.take(stream, offer),
+            (Hello::Pair { .. }, Who::Paired(_)) => wire::put(&mut stream, &Answer::Paired),
+            (Hello::Pair { name }, Who::Stranger(device)) => {
+                let answer = self.gate.pair(device, name);
+                (self.events)(Event::Asked);
+                wire::put(&mut stream, &answer)
+            }
+            _ => wire::put(&mut stream, &Answer::NotPaired),
         }
     }
 
-    fn take(&self, mut stream: TcpStream, offer: Offer) -> io::Result<()> {
+    fn take(&self, mut stream: TcpStream, offer: Offer, from_id: &str) -> io::Result<()> {
         if let Some(reason) = wrong(&offer) {
             return wire::put(&mut stream, &Answer::Refused { reason });
         }
         if !self.active.lock().unwrap().insert(offer.id.clone()) {
             return wire::put(&mut stream, &Answer::Busy);
         }
-        let result = self.take_one(&mut stream, &offer);
+        let result = self.take_one(&mut stream, &offer, from_id);
         self.active.lock().unwrap().remove(&offer.id);
         if result.is_err() {
             (self.events)(Event::Paused { id: offer.id });
@@ -137,7 +170,7 @@ impl Inbox {
         result
     }
 
-    fn take_one(&self, stream: &mut TcpStream, offer: &Offer) -> io::Result<()> {
+    fn take_one(&self, stream: &mut TcpStream, offer: &Offer, from_id: &str) -> io::Result<()> {
         if self.arrivals.lock().unwrap().iter().any(|a| a.id == offer.id) {
             return wire::put(stream, &Answer::Saved);
         }
@@ -201,8 +234,15 @@ impl Inbox {
             }
             file.sync_all()?;
         }
+        for entry in offer.entries.iter().filter(|e| !e.dir) {
+            let path = staging.join(&entry.path);
+            if risk::needs_mark(&path) {
+                // Some disks cannot store it. The file still has to arrive.
+                let _ = (self.mark)(&path);
+            }
+        }
 
-        let arrival = Arrival { id: offer.id.clone(), from: offer.from.clone(), paths: settle(&staging, &home, &offer.entries)?, at: now(), opened: false };
+        let arrival = Arrival { id: offer.id.clone(), from: offer.from.clone(), from_id: from_id.into(), paths: settle(&staging, &home, &offer.entries)?, at: now(), opened: false };
         self.remember(arrival.clone())?;
         (self.events)(Event::Arrived(arrival));
         // The files are safe even if this answer is lost: the next try gets it.

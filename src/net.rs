@@ -1,15 +1,17 @@
-//! Keeps the line to the other laptop: listens, finds it, notices it come back.
+//! Keeps the line to our laptop: listens, pairs, and notices it come back.
 use crate::WM_NEWS;
 use crate::setup::Config;
+use edgetoss::outbox::Outbox;
+use edgetoss::pairing::{Link, Pairing};
+use edgetoss::receive::{Event, Inbox};
+use edgetoss::tailnet::{Directory, Found};
+use edgetoss::{shell, tailnet};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use toss::outbox::Outbox;
-use toss::receive::{Event, Inbox, tailnet_only};
-use toss::{send, shell, tailnet};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -23,24 +25,36 @@ pub struct Coming {
 pub struct Shared {
     window: isize,
     pub pending: AtomicBool,
-    pub online: AtomicBool,
-    pub peer: Mutex<Option<SocketAddr>>,
-    pub peer_name: Mutex<String>,
+    pub link: Mutex<Link>,
+    /// Laptops to choose from.
+    pub found: Mutex<Vec<Found>>,
+    /// The list to choose from is on screen.
+    pub choosing: AtomicBool,
     pub coming: Mutex<HashMap<String, Coming>>,
     /// Arrived, but not shown yet.
     pub fresh: Mutex<Vec<String>>,
     wake: Mutex<Sender<()>>,
+    pairing: OnceLock<Arc<Pairing>>,
     outbox: OnceLock<Arc<Outbox>>,
     inbox: OnceLock<Arc<Inbox>>,
 }
 
 impl Shared {
+    pub fn pairing(&self) -> &Arc<Pairing> {
+        self.pairing.get().unwrap()
+    }
+
     pub fn outbox(&self) -> &Outbox {
         self.outbox.get().unwrap()
     }
 
     pub fn inbox(&self) -> &Inbox {
         self.inbox.get().unwrap()
+    }
+
+    /// Looks at the connection now instead of at the next round.
+    pub fn hurry(&self) {
+        let _ = self.wake.lock().unwrap().send(());
     }
 
     /// Tells the window to look again. Many changes become one message.
@@ -70,15 +84,16 @@ impl Shared {
                 self.coming.lock().unwrap().remove(&arrival.id);
                 self.fresh.lock().unwrap().push(arrival.id);
             }
-            Event::Opened { id } => self.outbox().opened(&id),
+            Event::Opened { id, by } => self.outbox().opened(&id, &by),
             Event::Seen => {
                 // Only when we thought it was off, or two laptops would greet
                 // each other forever.
-                if !self.online.load(Ordering::Relaxed) {
-                    let _ = self.wake.lock().unwrap().send(());
+                if *self.link.lock().unwrap() != Link::On {
+                    self.hurry();
                 }
                 return;
             }
+            Event::Asked => {}
         }
         self.changed();
     }
@@ -89,27 +104,46 @@ pub fn start(config: &Config, window: HWND) -> Arc<Shared> {
     let shared = Arc::new(Shared {
         window: window.0 as isize,
         pending: AtomicBool::new(false),
-        online: AtomicBool::new(false),
-        peer: Mutex::new(config.peer),
-        peer_name: Mutex::new(config.peer_name.clone()),
+        link: Mutex::new(Link::Off),
+        found: Mutex::default(),
+        choosing: AtomicBool::new(false),
         coming: Mutex::default(),
         fresh: Mutex::default(),
         wake: Mutex::new(wake),
+        pairing: OnceLock::new(),
         outbox: OnceLock::new(),
         inbox: OnceLock::new(),
     });
-    let tell = shared.clone();
-    let outbox = Outbox::start(config.name.clone(), config.home.join("outbox.json"), Duration::from_secs(4), Box::new(move || tell.changed()));
-    let tell = shared.clone();
-    let allow: fn(IpAddr) -> bool = if config.testing { |ip| ip.is_loopback() } else { tailnet_only };
-    let inbox = Inbox::new(
-        config.name.clone(), config.folder.clone(), config.home.join("received.json"), allow, shell::free_space,
-        Box::new(move |e| tell.event(e)),
+    let directory = Arc::new(match config.test.clone() {
+        Some(root) => Directory::new(move || serde_json::from_slice(&std::fs::read(root.join("tailnet.json")).ok()?).ok()),
+        None => Directory::new(tailnet::look),
+    });
+    let (tell, home) = (shared.clone(), config.home.clone());
+    let pairing = Arc::new(Pairing::new(
+        directory, config.name.clone(), config.port, config.paired.clone(),
+        Box::new(move |paired| {
+            Config::change(&home, |c| c.paired = Some(paired.clone()));
+            // What was dropped before there was anyone to send it to.
+            tell.outbox().hand_over("", &paired.id, &paired.name);
+            tell.changed();
+            tell.hurry();
+        }),
+    ));
+    let _ = shared.pairing.set(pairing.clone());
+    let (tell, ways) = (shared.clone(), pairing.clone());
+    let outbox = Outbox::start(
+        config.name.clone(), config.home.join("outbox.json"), Duration::from_secs(4), Box::new(move |id| ways.recent_line(id)),
+        Box::new(move || tell.changed()),
     );
     let _ = shared.outbox.set(outbox);
+    let tell = shared.clone();
+    let inbox = Inbox::new(
+        config.name.clone(), config.folder.clone(), config.home.join("received.json"), pairing, shell::free_space,
+        Box::new(move |e| tell.event(e)),
+    );
     let _ = shared.inbox.set(Arc::new(inbox));
-    let (line, config) = (shared.clone(), config.clone());
-    std::thread::spawn(move || keep(line, config, woken));
+    let (line, port) = (shared.clone(), config.port);
+    std::thread::spawn(move || keep(line, port, woken));
     shared
 }
 
@@ -120,47 +154,61 @@ fn listen(shared: &Shared, at: SocketAddr) -> bool {
     true
 }
 
-fn keep(shared: Arc<Shared>, config: Config, woken: Receiver<()>) {
-    let mut listening = config.listen.filter(|at| listen(&shared, *at));
-    let mut misses = 0;
+fn keep(shared: Arc<Shared>, port: u16, woken: Receiver<()>) {
+    let pairing = shared.pairing().clone();
+    let mut listening = None;
+    let mut missed = false;
+    let mut last = (Link::Off, None);
     loop {
-        let online = shared.online.load(Ordering::Relaxed);
-        // Asking Tailscale starts a program, so only ask when something is off.
-        // Only knock on our own door: a greeting would count as the other laptop.
-        let deaf = listening.is_none_or(|at| TcpStream::connect_timeout(&at, Duration::from_secs(2)).is_err());
-        let known = *shared.peer.lock().unwrap();
-        let mut found = known.and_then(|at| send::ping(at).ok().map(|name| (at, name)));
-        if !config.testing && (deaf || found.is_none()) {
-            let net = tailnet::look();
-            if let (true, Some(net)) = (deaf, &net) {
-                let at = SocketAddr::new(net.me, config.port);
+        let online = last.0 == Link::On;
+        // Asking Tailscale starts a program, so while all is well ask rarely.
+        let age = Duration::from_secs(if missed { 0 } else if online { 300 } else { 10 });
+        if let Some(net) = pairing.directory.get(age) {
+            let at = SocketAddr::new(net.me, port);
+            // Only knock on our own door, without saying anything.
+            let heard = || TcpStream::connect_timeout(&at, Duration::from_secs(2)).is_ok();
+            if listening != Some(at) || !heard() {
                 listening = Some(at).filter(|at| listen(&shared, *at));
             }
-            if let (None, Some(net)) = (&found, &net) {
-                found = tailnet::find(&net.others, config.port);
+            for item in shared.outbox().items() {
+                if let Some(device) = pairing.behind(&item.to, age) {
+                    shared.outbox().hand_over(&item.to, &device.id, &item.to_name);
+                }
             }
         }
-        if let Some((at, name)) = &found {
-            let renamed = *shared.peer_name.lock().unwrap() != *name;
-            if known != Some(*at) || renamed {
-                *shared.peer.lock().unwrap() = Some(*at);
-                *shared.peer_name.lock().unwrap() = name.clone();
-                Config::remember_peer(&config.home, *at, name);
-            }
+        if pairing.asking().is_some() && pairing.knock() {
+            shared.changed();
         }
-        misses = if found.is_some() { 0 } else { misses + 1 };
+
+        let link = pairing.check(age);
         // A slow line can miss once. Look again before calling it offline.
-        if online && misses == 1 {
+        if online && link == Link::Off && !missed {
+            missed = true;
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
-        let now = found.is_some();
-        if now != online || found.as_ref().is_some_and(|f| known != Some(f.0)) {
-            shared.online.store(now, Ordering::Relaxed);
-            shared.outbox().peer(found.map(|f| f.0));
+        missed = false;
+        let now = (link, pairing.paired().map(|p| p.id));
+        if now != last {
+            *shared.link.lock().unwrap() = link;
+            shared.outbox().online(now.1.clone().filter(|_| link == Link::On));
+            last = now;
             shared.changed();
         }
-        let pause = if now { 12 } else { 15 };
+
+        let asking = pairing.asking().is_some();
+        let choosing = shared.choosing.load(Ordering::Relaxed);
+        if (choosing || last.1.is_none()) && !asking {
+            let net = pairing.directory.get(Duration::from_secs(10));
+            let found = net.map(|net| tailnet::find(&net, port)).unwrap_or_default();
+            let mut shown = shared.found.lock().unwrap();
+            if *shown != found {
+                *shown = found;
+                drop(shown);
+                shared.changed();
+            }
+        }
+        let pause = if asking { 2 } else if choosing { 4 } else if link == Link::On { 12 } else { 15 };
         let _ = woken.recv_timeout(Duration::from_secs(pause));
         while woken.try_recv().is_ok() {}
     }

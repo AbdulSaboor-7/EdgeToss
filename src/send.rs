@@ -1,8 +1,9 @@
 use crate::wire::{self, Answer, CHUNK, Entry, Hello, MAGIC, Offer};
+use socket2::{Domain, Socket, Type};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,6 +14,14 @@ pub enum Problem {
     /// A person has to do something: a file is gone, or the disk is full.
     Stuck(String),
     Cancelled,
+}
+
+/// Always leaves from our own Tailscale address. When Tailscale is off that
+/// address is gone, so nothing can go out over the ordinary network instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    pub from: IpAddr,
+    pub to: SocketAddr,
 }
 
 fn later(e: io::Error) -> Problem {
@@ -64,8 +73,11 @@ fn add(path: &Path, name: String, parcel: &mut Parcel) -> Result<(), Problem> {
     Ok(())
 }
 
-fn connect(to: SocketAddr) -> Result<TcpStream, Problem> {
-    let mut stream = TcpStream::connect_timeout(&to, Duration::from_secs(8)).map_err(later)?;
+fn connect(line: Line) -> Result<TcpStream, Problem> {
+    let socket = Socket::new(Domain::for_address(line.to), Type::STREAM, None).map_err(later)?;
+    socket.bind(&SocketAddr::new(line.from, 0).into()).map_err(later)?;
+    socket.connect_timeout(&line.to.into(), Duration::from_secs(8)).map_err(later)?;
+    let mut stream: TcpStream = socket.into();
     // Long enough for the other side to hash a large half-finished file.
     stream.set_read_timeout(Some(Duration::from_secs(60))).map_err(later)?;
     stream.set_write_timeout(Some(Duration::from_secs(30))).map_err(later)?;
@@ -74,18 +86,25 @@ fn connect(to: SocketAddr) -> Result<TcpStream, Problem> {
     Ok(stream)
 }
 
-/// Asks who is there. Returns the person's name.
-pub fn ping(to: SocketAddr) -> Result<String, Problem> {
-    let mut stream = connect(to)?;
+/// Asks who is there. Returns the person's name, and whether that laptop is
+/// paired with us.
+pub fn ping(line: Line) -> Result<(String, bool), Problem> {
+    let mut stream = connect(line)?;
     wire::put(&mut stream, &Hello::Ping).map_err(later)?;
     match wire::get(&mut stream).map_err(later)? {
-        Answer::Pong { name } => Ok(name),
+        Answer::Pong { name, paired } => Ok((name, paired)),
         other => Err(Problem::Later(format!("unexpected answer: {other:?}"))),
     }
 }
 
-pub fn opened(to: SocketAddr, id: &str) -> Result<(), Problem> {
-    let mut stream = connect(to)?;
+pub fn pair(line: Line, name: &str) -> Result<Answer, Problem> {
+    let mut stream = connect(line)?;
+    wire::put(&mut stream, &Hello::Pair { name: name.into() }).map_err(later)?;
+    wire::get(&mut stream).map_err(later)
+}
+
+pub fn opened(line: Line, id: &str) -> Result<(), Problem> {
+    let mut stream = connect(line)?;
     wire::put(&mut stream, &Hello::Opened { id: id.into() }).map_err(later)?;
     wire::get::<Answer>(&mut stream).map_err(later).map(|_| ())
 }
@@ -93,7 +112,7 @@ pub fn opened(to: SocketAddr, id: &str) -> Result<(), Problem> {
 /// Sends a parcel, carrying on where an earlier try stopped. Returns only once
 /// the other laptop has everything saved. `progress` returns false to cancel.
 pub fn send(
-    to: SocketAddr,
+    line: Line,
     id: &str,
     from: &str,
     paths: &[PathBuf],
@@ -102,7 +121,7 @@ pub fn send(
     let parcel = pack(paths)?;
     let offer = Offer { id: id.into(), from: from.into(), entries: parcel.entries.clone() };
     let total = offer.total();
-    let mut stream = connect(to)?;
+    let mut stream = connect(line)?;
     wire::put(&mut stream, &Hello::Offer(offer)).map_err(later)?;
     let (have, hash) = match wire::get(&mut stream).map_err(later)? {
         Answer::Ready { have, hash } => (have, hash),

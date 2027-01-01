@@ -15,7 +15,7 @@ public static class Hidden {
   static extern bool CreateProcess(string app, string line, IntPtr a, IntPtr b, bool inherit, int flags, IntPtr env, string cwd, ref Startup s, out Info i);
   [DllImport("kernel32")] static extern int WaitForSingleObject(IntPtr handle, int ms);
   public static void Run(string program) {
-    string name = "toss-tests";
+    string name = "edgetoss-tests";
     if (CreateDesktop(name, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero) == IntPtr.Zero)
       throw new System.ComponentModel.Win32Exception();
     var s = new Startup(); s.cb = Marshal.SizeOf(typeof(Startup)); s.desktop = name; Info i;

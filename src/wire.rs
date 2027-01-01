@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
-pub const MAGIC: &[u8; 6] = b"TOSS1\n";
-const MAX_MESSAGE: usize = 32 << 20;
+pub const MAGIC: &[u8; 6] = b"EDGE2\n";
+pub const MAX_MESSAGE: usize = 32 << 20;
 pub const CHUNK: usize = 256 << 10;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -34,11 +34,19 @@ pub enum Hello {
     Offer(Offer),
     /// The receiver opened the files: the sender's second tick.
     Opened { id: String },
+    /// Asks to pair. Answered by a person on the other side.
+    Pair { name: String },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Answer {
-    Pong { name: String },
+    Pong { name: String, paired: bool },
+    Paired,
+    /// The question is on their screen.
+    Asked,
+    Declined,
+    /// We only take files from the laptop we are paired with.
+    NotPaired,
     /// `have` bytes are already here, and this is their hash.
     Ready { have: u64, hash: String },
     /// Everything is on disk under its final name.
@@ -61,10 +69,14 @@ pub fn put<T: Serialize>(to: &mut impl Write, message: &T) -> io::Result<()> {
 }
 
 pub fn get<T: DeserializeOwned>(from: &mut impl Read) -> io::Result<T> {
+    get_up_to(from, MAX_MESSAGE)
+}
+
+pub fn get_up_to<T: DeserializeOwned>(from: &mut impl Read, most: usize) -> io::Result<T> {
     let mut length = [0; 4];
     from.read_exact(&mut length)?;
     let length = u32::from_le_bytes(length) as usize;
-    if length > MAX_MESSAGE {
+    if length > most {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "message too large"));
     }
     let mut body = Vec::new();
