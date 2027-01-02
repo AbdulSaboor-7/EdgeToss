@@ -101,7 +101,8 @@ impl Laptop {
             .flat_map(|y| (0..W as i32).map(move |x| (x as f32, y as f32)))
             .filter(|(x, y)| scene.hit(*x, *y) == want)
             .collect();
-        let (x, y) = spots[spots.len() / 2];
+        let middle = |of: fn(&(f32, f32)) -> f32| spots.iter().map(of).sum::<f32>() / spots.len() as f32;
+        let (x, y) = (middle(|s| s.0), middle(|s| s.1));
         let mut r = RECT::default();
         unsafe { GetClientRect(self.window(), &mut r).unwrap() };
         let zoom = r.right as f32 / W;
@@ -276,6 +277,7 @@ fn update(dir: &Path) {
 }
 
 fn main() {
+    let _ = unsafe { windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let dir = PathBuf::from(std::env::var("DRIVE_DIR").unwrap());
     *LOG.lock().unwrap() = Some(fs::File::create(dir.join("drive.log")).unwrap());
     let fail = dir.join("drive.log");

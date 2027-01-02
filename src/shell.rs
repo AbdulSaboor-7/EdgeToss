@@ -98,7 +98,11 @@ unsafe fn selection(front: HWND, desktop: bool) -> Result<Vec<PathBuf>> {
 unsafe fn picked(browser: &IShellBrowser) -> Result<Vec<PathBuf>> {
     unsafe {
         let view: IFolderView2 = browser.QueryActiveShellView()?.cast()?;
-        let items = view.GetSelection(false)?;
+        let items = match view.GetSelection(false) {
+            // One of the ways Windows says that nothing is selected.
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(vec![]),
+            items => items?,
+        };
         let mut paths = vec![];
         for n in 0..items.GetCount()? {
             if let Ok(name) = items.GetItemAt(n)?.GetDisplayName(SIGDN_FILESYSPATH) {

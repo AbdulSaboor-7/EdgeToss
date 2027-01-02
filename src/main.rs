@@ -7,7 +7,7 @@ use net::Shared;
 use setup::Config;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -123,6 +123,10 @@ struct App {
     tick_until: Instant,
     card: Card,
     card_until: Instant,
+    /// Opened with a click, so a click elsewhere closes it again.
+    by_hand: bool,
+    /// The right-click menu is open.
+    menu: bool,
     things: Vec<Thing>,
     hover: Hit,
     inside: bool,
@@ -140,6 +144,7 @@ struct App {
     offered: bool,
     /// The request that was shown last.
     asked: Option<String>,
+    declined: Option<String>,
     hidden: bool,
     last: Instant,
     quick: bool,
@@ -153,6 +158,12 @@ fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 fn seconds(n: f32) -> Instant {
     Instant::now() + Duration::from_secs_f32(n)
+}
+
+/// Whether a mouse button went down since the last time this was asked.
+fn clicked() -> bool {
+    let down = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) } != 0;
+    down(VK_LBUTTON) | down(VK_RBUTTON)
 }
 
 fn ago(at: u64) -> String {
@@ -185,10 +196,45 @@ impl App {
     fn show(&mut self, card: Card, time: f32) {
         self.card = card;
         self.card_until = seconds(time);
+        self.by_hand = false;
         self.message = None;
         let choosing = self.card == Card::Choose;
         if self.shared.choosing.swap(choosing, Ordering::Relaxed) != choosing && choosing {
             self.shared.hurry();
+        }
+    }
+
+    fn show_by_hand(&mut self, card: Card, time: f32) {
+        self.show(card, time);
+        self.by_hand = true;
+        clicked(); // Forget the click that opened it.
+    }
+
+    /// The mouse is gone: a card does not stay long after that.
+    fn left(&mut self) {
+        self.inside = false;
+        self.hover = Hit::Nothing;
+        let asking = self.shared.pairing().asking().is_some();
+        let stay = match self.card {
+            Card::Asked => return,
+            Card::Choose if asking => 10.0,
+            Card::Choose if !self.by_hand => 5.0,
+            Card::Choose => 2.0,
+            _ => 1.2,
+        };
+        self.card_until = self.card_until.min(seconds(stay)).max(seconds(0.6));
+    }
+
+    /// While a card is open: has the mouse gone, or clicked something else?
+    fn watch_mouse(&mut self) {
+        if self.inside && self.press.is_none() {
+            let mut at = POINT::default();
+            if unsafe { GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) != self.window } {
+                self.left();
+            }
+        }
+        if clicked() && self.by_hand && !self.inside && matches!(self.card, Card::Recent | Card::Choose) {
+            self.card = Card::Closed;
         }
     }
 
@@ -219,6 +265,16 @@ impl App {
             }
             _ => {}
         }
+        let declined = pairing.declined();
+        if declined != self.declined && self.card == Card::Closed {
+            let found = self.shared.found.lock().unwrap();
+            let name = found.iter().find(|f| Some(&f.device.id) == declined.as_ref()).map(|f| f.name.clone());
+            drop(found);
+            if let Some(name) = name {
+                self.say(format!("{name} did not accept"), 4.0);
+            }
+        }
+        self.declined = declined;
         if self.paired.is_none() && !self.offered && !self.shared.found.lock().unwrap().is_empty() && self.card == Card::Closed {
             self.offered = true;
             self.show(Card::Choose, 120.0);
@@ -271,8 +327,7 @@ impl App {
                 State::Opened => self.say(format!("{who} opened {}", item.title), 3.0),
                 State::Stuck(_) => {
                     self.tick_until = Instant::now();
-                    self.card = Card::Recent;
-                    self.card_until = seconds(8.0);
+                    self.show(Card::Recent, 8.0);
                 }
                 State::Sending => {
                     self.tick_until = Instant::now();
@@ -286,6 +341,7 @@ impl App {
             self.message = None;
             let mut ids = if let Card::New(old) = &self.card { old.clone() } else { vec![] };
             ids.extend(fresh);
+            self.by_hand = false;
             self.card = Card::New(ids);
             self.card_until = seconds(12.0);
         }
@@ -449,7 +505,7 @@ impl App {
         let over = self.drag == Some(true);
         let on_bubble = self.hover == Hit::Bubble && self.inside;
         let tick = clock < self.tick_until;
-        let out = open || ring.is_some() || over || on_bubble || tick || self.message.is_some() || self.drag_seen.is_some();
+        let out = open || self.menu || ring.is_some() || over || on_bubble || tick || self.message.is_some() || self.drag_seen.is_some();
         self.out.to = out as u8 as f32;
         self.scale.to = if over { 1.2 } else if on_bubble { 1.08 } else { 1.0 };
         self.tick.to = tick as u8 as f32;
@@ -481,7 +537,7 @@ impl App {
         if open {
             self.things = self.collect();
         }
-        let quick = open || tick || self.message.is_some() || self.drag_seen.is_some();
+        let quick = open || self.menu || tick || self.message.is_some() || self.drag_seen.is_some();
         if quick != self.quick {
             self.quick = quick;
             unsafe {
@@ -606,11 +662,15 @@ impl App {
     fn housekeeping(&mut self) {
         let hide = shell::full_screen(&self.screen);
         unsafe {
+            let back = self.hidden && !hide;
             if hide != self.hidden {
                 self.hidden = hide;
                 let _ = ShowWindow(self.window, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
-            if !hide && self.drag.is_none() {
+            // Only when it was really pushed down: doing it every time puts it
+            // in front of open menus, its own included.
+            let pushed = GetWindowLongW(self.window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0;
+            if !hide && (pushed || back) && self.drag.is_none() && !self.menu {
                 let _ = SetWindowPos(self.window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
@@ -695,7 +755,7 @@ impl App {
                 } else {
                     (Card::Recent, 5.0)
                 };
-                self.show(if self.card == card { Card::Closed } else { card }, time);
+                self.show_by_hand(if self.card == card { Card::Closed } else { card }, time);
             }
             Hit::Row(n) => match self.things.get(n).cloned() {
                 Some(Thing::In(a)) => after = After::Open(a),
@@ -746,7 +806,7 @@ impl App {
         } else {
             pairing.ask(who);
         }
-        self.card_until = seconds(120.0);
+        self.card_until = seconds(30.0);
         self.shared.hurry();
     }
 
@@ -813,6 +873,26 @@ fn menu(window: HWND) {
     let Some((folder, home, startup)) = with(|a| (a.config.folder.clone(), a.config.home.clone(), setup::starts_with_windows())) else {
         return;
     };
+    // The menu takes over, so a card must not be in its way. It goes at once:
+    // nothing moves smoothly while a menu is open.
+    with(|a| {
+        a.menu = true;
+        a.card = Card::Closed;
+        a.message = None;
+        a.inside = false;
+        a.hover = Hit::Nothing;
+        a.refresh();
+        (a.card_in.at, a.label_in.at, a.out.at) = (0.0, 0.0, 1.0);
+        a.paint()
+    });
+    choose(window, &folder, &home, startup);
+    with(|a| {
+        a.menu = false;
+        a.refresh()
+    });
+}
+
+fn choose(window: HWND, folder: &Path, home: &Path, startup: bool) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open received files"));
@@ -826,23 +906,25 @@ fn menu(window: HWND) {
         let _ = GetCursorPos(&mut at);
         let _ = SetForegroundWindow(window);
         let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, at.x, at.y, None, window, None);
+        // Windows needs this, or the next menu can close straight away.
+        let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         match choice.0 {
             1 => {
-                let _ = std::fs::create_dir_all(&folder);
-                shell::open(&folder);
+                let _ = std::fs::create_dir_all(folder);
+                shell::open(folder);
             }
-            2 => setup::start_with_windows(!startup, &home),
+            2 => setup::start_with_windows(!startup, home),
             3 => drop(shell::open(&home.join("settings.json"))),
             4 => drop(DestroyWindow(window)),
             5 => drop(with(|a| {
-                a.show(Card::Choose, 60.0);
+                a.show_by_hand(Card::Choose, 10.0);
                 a.refresh()
             })),
             6 => {
                 let text = w!("Remove EdgeToss, its settings and its lists from this laptop?\n\nReceived files stay where they are. Files still waiting to be sent will not be sent.");
                 if MessageBoxW(None, text, w!("Uninstall EdgeToss"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES {
-                    setup::uninstall(&home);
+                    setup::uninstall(home);
                 }
             }
             _ => {}
@@ -930,8 +1012,13 @@ unsafe extern "system" fn handle(window: HWND, message: u32, wp: WPARAM, lp: LPA
             with(|a| {
                 if wp.0 == SLOW {
                     a.housekeeping();
+                } else if a.card != Card::Closed {
+                    a.watch_mouse();
                 }
-                a.refresh()
+                a.refresh();
+                if a.menu {
+                    a.animate();
+                }
             });
             After::Nothing
         }
@@ -964,11 +1051,7 @@ unsafe extern "system" fn handle(window: HWND, message: u32, wp: WPARAM, lp: LPA
         WM_MOUSEMOVE => with(|a| a.mouse_move(lp)).unwrap_or(After::Nothing),
         WM_MOUSELEAVE => {
             with(|a| {
-                a.inside = false;
-                a.hover = Hit::Nothing;
-                if !matches!(a.card, Card::Choose | Card::Asked) {
-                    a.card_until = a.card_until.min(seconds(1.2)).max(seconds(0.6));
-                }
+                a.left();
                 a.refresh()
             });
             After::Nothing
@@ -1031,8 +1114,8 @@ fn main() -> Result<()> {
             window, shared, config, painter: Painter::new()?, canvas: Canvas::new(1.0)?, zoom: 1.0, origin: POINT::default(),
             visible: (0.0, H), screen: RECT::default(), out: Spring::new(0.0), scale: Spring::new(1.0), label_in: Spring::new(0.0),
             card_in: Spring::new(0.0), tick: Spring::new(0.0), label: String::new(), heading: String::new(), message: None, tick_until: long_ago,
-            card: Card::Closed, card_until: long_ago, things: vec![], hover: Hit::Nothing, inside: false, press: None, moving: false,
-            drag: None, drag_seen: None, own_drag: false, states, speeds: HashMap::new(), shortcut, paired, offered: false, asked: None, hidden: false, last: long_ago, quick: false,
+            card: Card::Closed, card_until: long_ago, by_hand: false, menu: false, things: vec![], hover: Hit::Nothing, inside: false, press: None, moving: false,
+            drag: None, drag_seen: None, own_drag: false, states, speeds: HashMap::new(), shortcut, paired, offered: false, asked: None, declined: None, hidden: false, last: long_ago, quick: false,
         };
         app.place();
         if app.paired.is_none() {
